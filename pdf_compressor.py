@@ -118,41 +118,51 @@ def compress_pdf_file(input_file, output_file=None, compression_level=3):
                 
                 # Process each image on the page
                 for img_index, img_info in enumerate(image_list):
+                    # 2026-07-30 MEMORY FIX. Every Pillow Image here holds a decoded raster
+                    # buffer (a 3000x3000 RGB is ~27MB). convert() and resize() each return a
+                    # NEW image and the old binding was simply dropped, and output_buf was
+                    # never closed. Combined with gunicorn workers that never recycled, the
+                    # high-water RSS was billed 24/7 - 82% of a $84.80 Railway bill.
+                    # img/output_buf are declared here so the finally can always release them.
+                    img = None
+                    output_buf = None
                     try:
                         xref = img_info[0]
-                        
+
                         # Extract the image
                         base_image = doc.extract_image(xref)
                         image_bytes = base_image["image"]
-                        
+
                         # Skip very small images (likely icons or decorations)
                         if len(image_bytes) < 10000:  # Skip images smaller than ~10KB
                             continue
-                        
+
                         # Try to open and process the image
                         img = Image.open(io.BytesIO(image_bytes))
-                        
+
                         # Skip very small images in dimensions
                         if img.width < 100 or img.height < 100:
                             continue
-                        
+
                         logger.debug(f"Processing image {img_index} on page {page_num}: {img.width}x{img.height}")
-                        
+
                         # Convert RGBA to RGB if needed
                         if img.mode == 'RGBA':
-                            img = img.convert('RGB')
-                        
+                            _prev, img = img, img.convert('RGB')
+                            _prev.close()
+
                         # Calculate scaling if image is too large
                         current_max = max(img.width, img.height)
                         scale_factor = 1.0
-                        
+
                         if current_max > max_dimension:
                             scale_factor = max_dimension / current_max
                             new_width = int(img.width * scale_factor)
                             new_height = int(img.height * scale_factor)
-                            img = img.resize((new_width, new_height), Image.LANCZOS)
+                            _prev, img = img, img.resize((new_width, new_height), Image.LANCZOS)
+                            _prev.close()
                             logger.debug(f"Resized image to: {new_width}x{new_height}")
-                        
+
                         # Compress the image
                         output_buf = io.BytesIO()
                         img.save(output_buf, format='JPEG', quality=quality, optimize=True)
@@ -179,6 +189,18 @@ def compress_pdf_file(input_file, output_file=None, compression_level=3):
                     except Exception as e:
                         logger.warning(f"Failed to process image {img_index} on page {page_num}: {e}")
                         continue
+                    finally:
+                        # Runs on the happy path, the `continue`s above, and on error.
+                        if img is not None:
+                            try:
+                                img.close()
+                            except Exception:
+                                pass
+                        if output_buf is not None:
+                            try:
+                                output_buf.close()
+                            except Exception:
+                                pass
             
             # Save the PDF with optimizations
             save_options = {
@@ -188,13 +210,16 @@ def compress_pdf_file(input_file, output_file=None, compression_level=3):
                 "ascii": False     # Use binary encoding
             }
             
-            if images_compressed:
-                doc.save(output_file, **save_options)
-            else:
-                # Even if no images were compressed, apply general PDF optimizations
-                doc.save(output_file, **save_options)
-            
-            doc.close()
+            # 2026-07-30: doc.close() used to sit here unguarded, so any failure in
+            # doc.save() leaked the whole PyMuPDF document for the life of the worker.
+            try:
+                if images_compressed:
+                    doc.save(output_file, **save_options)
+                else:
+                    # Even if no images were compressed, apply general PDF optimizations
+                    doc.save(output_file, **save_options)
+            finally:
+                doc.close()
             
             # Check compression results
             input_size = os.path.getsize(input_file)
