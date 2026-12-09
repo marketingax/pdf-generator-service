@@ -12,6 +12,7 @@
 #   - Integrates PDF compression to reduce file sizes
 
 import os
+import base64
 import json
 import uuid
 import logging
@@ -43,7 +44,7 @@ class Config:
     """Application configuration settings"""
     
     # File storage settings
-    UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER', 'generated_pdfs')
+    UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER', '/tmp/generated_pdfs' if os.environ.get('VERCEL') else 'generated_pdfs')
     MAX_FILE_AGE_HOURS = int(os.environ.get('MAX_FILE_AGE_HOURS', '24'))
     
     # Server settings
@@ -156,6 +157,7 @@ def webhook():
         # Generate unique filename
         file_id = str(uuid.uuid4())
         filename = f"{file_id}.pdf"
+        Path(Config.UPLOAD_FOLDER).mkdir(parents=True, exist_ok=True)
         filepath = Path(Config.UPLOAD_FOLDER) / filename
         
         logger.info(f"Generating PDF for title: {data['title']}")
@@ -200,6 +202,10 @@ def webhook():
             'filename': filename,
             'download_url': download_url,
             'file_size': file_size,
+            # Inline copy: on serverless hosts the /download request can land on a
+            # different instance than the one that wrote the file, so callers
+            # should prefer this over download_url.
+            'pdf_base64': base64.b64encode(filepath.read_bytes()).decode('ascii'),
             'compressed': Config.COMPRESSION_ENABLED,
             'expires_at': (datetime.utcnow() + timedelta(hours=Config.MAX_FILE_AGE_HOURS)).isoformat(),
             'timestamp': datetime.utcnow().isoformat()
